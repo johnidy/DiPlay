@@ -1,0 +1,130 @@
+name: Release DiPlay TV (sharp-tv)
+
+on:
+  push:
+    tags:
+      - 'v*-tv*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.2.23-tv.1)'
+        required: true
+        default: 'v0.2.23-tv.1'
+      prerelease:
+        description: 'Mark as pre-release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Reject credential files in public source
+        run: python3 scripts/check_public_tree.py
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+          else
+            TAG="$INPUT_TAG"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "Release tag must not be empty" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Using release tag: $TAG"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-37.0 build-tools;36.0.0 ndk;28.2.13676358
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Lint and build credential-free TV APK
+        run: ./gradlew :tv:lintDebug :tv:assembleDebug --stacktrace
+
+      - name: Package release APK and verify no MFi credentials bundled
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          SRC_APK="tv/build/outputs/apk/debug/tv-debug.apk"
+          if unzip -l "$SRC_APK" | grep -q 'offline-mfi'; then
+            echo "ERROR: APK unexpectedly contains offline-mfi assets" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          OUT_APK="dist/DiPlay-TV-${TAG}.apk"
+          cp "$SRC_APK" "$OUT_APK"
+          (cd dist && sha256sum "DiPlay-TV-${TAG}.apk" > "DiPlay-TV-${TAG}.apk.sha256")
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DiPlay-TV-${{ steps.meta.outputs.tag }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease || false }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          APK_FILE="dist/DiPlay-TV-${TAG}.apk"
+          SHA_FILE="dist/DiPlay-TV-${TAG}.apk.sha256"
+          cat > release-notes.md <<'NOTES'
+          ## DiPlay TV（Android 4.4 / API 19+ 无线 CarPlay）
+
+          面向旧款 Android 4.4 智能电视（已在夏普 Hi3751 / Android 4.4.2 实机验证）的轻量化无线 CarPlay 客户端（`:tv` 模块）。
+
+          ### 主要特性
+          - **Android 4.4 (API 19+) 完整兼容**：纯原生 View + `SurfaceView`、MultiDex 与 JDK desugaring；修复 KitKat 下 JmDNS UDP 5353 端口冲突、IPv6 wildcard 绑定、`TcpLiveness`、`AudioTrack`/`AudioFocus` 与 `MediaCodec` 兼容问题。
+          - **原生 C ChaCha20-Poly1305 JNI 加速**：内置独立 RFC 8439 C 库（`libdiplay_tv_chacha.so`），在 Dalvik 下视频解密耗时降至 ~1 ms 级别。
+          - **海思等硬解零滞留帧冲洗**：新增 `H264IdleFlushSink` 非参考 P-Skip 空闲冲洗，解决静止画面下硬解缓冲滞留导致的方向键数秒延迟。
+          - **完整无线音频与遥控体验**：完整无线音频能力协商（音乐 AAC-LC 电视端输出 + API 19 Concentus Opus 语音/导航软解兜底）、四向方向键二维焦点控制（上/下/左/右 + 频道/翻页滚轮）、退回桌面后重开自动恢复全屏投屏并刷新关键帧。
+          - **便捷设置**：自动记住 Wi-Fi 名称与密码、支持开启蓝牙可发现配对、支持本地离线 MFi / 远程 MFi / USB CH341。
+
+          ### MFi 认证说明
+          本公开构建包**不包含**任何 MFi 证书或私钥文件。你可以：
+          1. 将 `identity.pk8` 与 `certificate.p7b` 放到电视的 `/sdcard/diplay-mfi/` 目录；或
+          2. 在应用内切换使用远程 MFi 服务或 USB CH341 硬件认证模块；或
+          3. 从本分支自行源码构建时，在仓库根目录放置 `offline-mfi/`（已被 `.gitignore` 忽略）自动打包。
+          NOTES
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_FILE" "$SHA_FILE" --clobber
+            gh release edit "$TAG" --title "DiPlay TV ${TAG}" --notes-file release-notes.md
+          else
+            EXTRA_ARGS=()
+            if [ "$PRERELEASE" = "true" ]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" "$APK_FILE" "$SHA_FILE" \
+              --target "$TARGET_SHA" \
+              --title "DiPlay TV ${TAG}" \
+              --notes-file release-notes.md \
+              "${EXTRA_ARGS[@]}"
+          fi
