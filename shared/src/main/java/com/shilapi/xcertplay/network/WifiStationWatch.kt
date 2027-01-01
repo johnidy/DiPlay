@@ -8,6 +8,8 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
 import android.os.SystemClock
+import androidx.annotation.RequiresApi
+import com.shilapi.xcertplay.compat.systemServiceCompat
 import java.io.Closeable
 import java.net.Inet4Address
 
@@ -18,31 +20,22 @@ import java.net.Inet4Address
  * flagged. No network name, BSSID or address is logged; a network is numbered in the order it appeared.
  */
 class WifiStationWatch(context: Context, private val log: (String) -> Unit) : Closeable {
-    private val connectivity = context.applicationContext.getSystemService(ConnectivityManager::class.java)
+    private val connectivity = context.applicationContext.systemServiceCompat(
+        Context.CONNECTIVITY_SERVICE,
+        ConnectivityManager::class.java,
+    )
     private val state = WifiStationLog(log)
-    private var callback: ConnectivityManager.NetworkCallback? = null
+    private var callback: Any? = null
 
     fun start() = synchronized(this) {
         if (callback != null) return@synchronized
-        val manager = connectivity ?: return@synchronized log(WifiStationLines.unavailable("no ConnectivityManager"))
-        val next = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) = state.available(network)
-
-            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = state.flags(
-                network,
-                validated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
-                metered = !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
-                internet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
-            )
-
-            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) =
-                state.iphoneHotspotRange(network, properties.linkAddresses.any { iphoneHotspotRange(it.address) })
-
-            override fun onLost(network: Network) = state.lost(network)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
+            log(WifiStationLines.unavailable("api-${Build.VERSION.SDK_INT}"))
+            return@synchronized
         }
+        val manager = connectivity ?: return@synchronized log(WifiStationLines.unavailable("no ConnectivityManager"))
         try {
-            manager.registerNetworkCallback(wifiRequest(), next)
-            callback = next
+            callback = WifiStationWatchApi21.register(manager, state)
             log(WifiStationLines.watching())
         } catch (error: RuntimeException) {
             log(WifiStationLines.unavailable(error.javaClass.simpleName))
@@ -52,21 +45,50 @@ class WifiStationWatch(context: Context, private val log: (String) -> Unit) : Cl
     override fun close() = synchronized(this) {
         val registered = callback ?: return@synchronized
         callback = null
-        runCatching { connectivity?.unregisterNetworkCallback(registered) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            connectivity?.let { WifiStationWatchApi21.unregister(it, registered) }
+        }
         Unit
     }
 
-    // Every Wi-Fi network, with or without internet. NetworkRequest.Builder.clearCapabilities needs API 30.
-    private fun wifiRequest(): NetworkRequest {
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            NetworkRequest.Builder().clearCapabilities()
-        } else {
-            NetworkRequest.Builder()
-                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
-                .removeCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+    @RequiresApi(Build.VERSION_CODES.LOLLIPOP)
+    private object WifiStationWatchApi21 {
+        fun register(manager: ConnectivityManager, state: WifiStationLog): ConnectivityManager.NetworkCallback {
+            val next = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = state.available(network)
+
+                override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = state.flags(
+                    network,
+                    validated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                    metered = !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+                    internet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                )
+
+                override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) =
+                    state.iphoneHotspotRange(network, properties.linkAddresses.any { iphoneHotspotRange(it.address) })
+
+                override fun onLost(network: Network) = state.lost(network)
+            }
+            manager.registerNetworkCallback(wifiRequest(), next)
+            return next
         }
-        return builder.addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+
+        fun unregister(manager: ConnectivityManager, registered: Any) {
+            runCatching { manager.unregisterNetworkCallback(registered as ConnectivityManager.NetworkCallback) }
+        }
+
+        // Every Wi-Fi network, with or without internet. NetworkRequest.Builder.clearCapabilities needs API 30.
+        private fun wifiRequest(): NetworkRequest {
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                NetworkRequest.Builder().clearCapabilities()
+            } else {
+                NetworkRequest.Builder()
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+            }
+            return builder.addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+        }
     }
 
     companion object {

@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay.airplay
 
+import com.shilapi.xcertplay.compat.wildcardSocketAddressCompat
 import java.io.Closeable
 import java.io.IOException
 import java.net.DatagramPacket
@@ -198,7 +199,7 @@ class AudioStream(
     private fun bindAnyPort(): DatagramSocket {
         val socket = DatagramSocket(null)
         socket.reuseAddress = true
-        socket.bind(InetSocketAddress(InetAddress.getByName("::"), 0))
+        socket.bind(wildcardSocketAddressCompat(0))
         return socket
     }
 

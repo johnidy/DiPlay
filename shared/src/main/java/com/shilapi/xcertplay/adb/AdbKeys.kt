@@ -2,6 +2,7 @@ package com.shilapi.xcertplay.adb
 
 import android.content.Context
 import com.shilapi.xcertplay.compat.Base64Compat
+import com.shilapi.xcertplay.compat.noBackupFilesDirCompat
 import java.io.File
 import java.math.BigInteger
 import java.nio.ByteBuffer
@@ -32,7 +33,7 @@ object AdbKeys {
     /** Loads the key from app-private storage, or makes one on first use. */
     @Synchronized
     fun load(context: Context): KeyPair {
-        val dir = File(context.noBackupFilesDir, DIR)
+        val dir = File(context.noBackupFilesDirCompat(), DIR)
         val privateFile = File(dir, PRIVATE)
         val publicFile = File(dir, PUBLIC)
         runCatching {

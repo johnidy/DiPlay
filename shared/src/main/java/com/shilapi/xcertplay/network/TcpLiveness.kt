@@ -46,30 +46,28 @@ internal object TcpLiveness {
         findAndroid7Setter: () -> IntSocketOption,
     ) {
         socket.keepAlive = true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
+            diagnostic("TCP peer health tuning unavailable: API ${Build.VERSION.SDK_INT}")
+            return
+        }
         if (Build.VERSION.SDK_INT < 26) {
             diagnostic(tuneAndroid7(socket, findAndroid7Setter))
             return
         }
         try {
             if (Build.VERSION.SDK_INT >= 29) {
-                ParcelFileDescriptor.fromSocket(socket).use { duplicate -> tune(duplicate.fileDescriptor) }
+                ParcelFileDescriptor.fromSocket(socket).use { duplicate ->
+                    TcpLivenessApi21.tuneApi26(duplicate.fileDescriptor)
+                }
             } else {
                 // Before 29, fromSocket wraps the socket's own descriptor rather than a duplicate, and closing,
                 // detaching or finalizing that wrapper closes or clears it, so tune the descriptor unwrapped.
-                tune(ownDescriptor(socket))
+                TcpLivenessApi21.tuneApi26(ownDescriptor(socket))
             }
             diagnostic(ENABLED)
         } catch (failure: Exception) {
             diagnostic("TCP peer health tuning unavailable: ${failure.javaClass.simpleName}")
         }
-    }
-
-    @RequiresApi(26)
-    private fun tune(fd: FileDescriptor) {
-        Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, TCP_KEEPIDLE, IDLE_SECONDS)
-        Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, TCP_KEEPINTVL, INTERVAL_SECONDS)
-        Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, TCP_KEEPCNT, PROBE_COUNT)
-        Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, OsConstants.TCP_USER_TIMEOUT, USER_TIMEOUT_MS)
     }
 
     /**
@@ -96,7 +94,11 @@ internal object TcpLiveness {
             ENABLED
         } catch (failure: Exception) {
             val cause = (failure as? InvocationTargetException)?.targetException ?: failure
-            val errno = (cause as? ErrnoException)?.let { " errno=${it.errno}" }.orEmpty()
+            val errno = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                TcpLivenessApi21.errnoSuffix(cause)
+            } else {
+                ""
+            }
             "TCP peer health tuning unavailable: API ${Build.VERSION.SDK_INT} " +
                 "${cause.javaClass.simpleName}$errno at $step"
         }
@@ -111,9 +113,25 @@ internal object TcpLiveness {
      * Android 5, but joined the SDK only in API 26. Hidden-API enforcement starts at API 28, so on API 24-25 a
      * lookup by name reaches it.
      */
-    private fun platformSetsockoptInt(): IntSocketOption {
-        val int = Int::class.javaPrimitiveType
-        val method = Os::class.java.getMethod("setsockoptInt", FileDescriptor::class.java, int, int, int)
-        return IntSocketOption { fd, level, option, value -> method.invoke(null, fd, level, option, value) }
+    private fun platformSetsockoptInt(): IntSocketOption = TcpLivenessApi21.platformSetsockoptInt()
+
+    @RequiresApi(Build.VERSION_CODES.LOLLIPOP)
+    private object TcpLivenessApi21 {
+        @RequiresApi(26)
+        fun tuneApi26(fd: FileDescriptor) {
+            Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, TCP_KEEPIDLE, IDLE_SECONDS)
+            Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, TCP_KEEPINTVL, INTERVAL_SECONDS)
+            Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, TCP_KEEPCNT, PROBE_COUNT)
+            Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, OsConstants.TCP_USER_TIMEOUT, USER_TIMEOUT_MS)
+        }
+
+        fun errnoSuffix(cause: Throwable): String =
+            (cause as? ErrnoException)?.let { " errno=${it.errno}" }.orEmpty()
+
+        fun platformSetsockoptInt(): IntSocketOption {
+            val int = Int::class.javaPrimitiveType
+            val method = Os::class.java.getMethod("setsockoptInt", FileDescriptor::class.java, int, int, int)
+            return IntSocketOption { fd, level, option, value -> method.invoke(null, fd, level, option, value) }
+        }
     }
 }

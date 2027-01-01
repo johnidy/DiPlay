@@ -1,6 +1,7 @@
 package com.shilapi.xcertplay.airplay
 
 import android.util.Log
+import com.shilapi.xcertplay.compat.wildcardSocketAddressCompat
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
@@ -56,7 +57,7 @@ class ScreenStream(
         this.listener = listener
         val bound = ServerSocket()
         bound.reuseAddress = true
-        bound.bind(InetSocketAddress(InetAddress.getByName("::"), 0))
+        bound.bind(wildcardSocketAddressCompat(0))
         server = bound
         thread = Thread({ accept(bound) }, "airplay-screen").apply { isDaemon = true; start() }
         return bound.localPort

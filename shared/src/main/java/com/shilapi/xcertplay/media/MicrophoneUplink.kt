@@ -13,6 +13,7 @@ import com.shilapi.xcertplay.airplay.AudioCodecKind
 import com.shilapi.xcertplay.airplay.MicrophoneConfig
 import com.shilapi.xcertplay.airplay.MicrophoneCounters
 import com.shilapi.xcertplay.airplay.MicrophonePacketizer
+import com.shilapi.xcertplay.compat.wildcardSocketAddressCompat
 import java.io.Closeable
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -183,7 +184,7 @@ internal class MicrophoneUplink(
         val nextSocket = try {
             DatagramSocket(null).apply {
                 reuseAddress = true
-                bind(InetSocketAddress(InetAddress.getByName("::"), 0))
+                bind(wildcardSocketAddressCompat(0))
             }
         } catch (error: Exception) {
             Log.e(TAG, "microphone socket creation failed", error)
@@ -969,8 +970,8 @@ internal fun interface MicrophoneRecorderFactory {
 }
 
 internal object PlatformMicrophoneRecorders : MicrophoneRecorderFactory {
-    override fun create(source: Int, sampleRate: Int, channelMask: Int, bufferSize: Int): MicrophoneRecorder =
-        PlatformMicrophoneRecorder(
+    override fun create(source: Int, sampleRate: Int, channelMask: Int, bufferSize: Int): MicrophoneRecorder {
+        val record = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
             AudioRecord.Builder()
                 .setAudioSource(source)
                 .setAudioFormat(
@@ -981,8 +982,19 @@ internal object PlatformMicrophoneRecorders : MicrophoneRecorderFactory {
                         .build(),
                 )
                 .setBufferSizeInBytes(bufferSize)
-                .build(),
-        )
+                .build()
+        } else {
+            @Suppress("DEPRECATION")
+            AudioRecord(
+                source,
+                sampleRate,
+                channelMask,
+                AndroidAudioFormat.ENCODING_PCM_16BIT,
+                bufferSize,
+            )
+        }
+        return PlatformMicrophoneRecorder(record)
+    }
 }
 
 private class PlatformMicrophoneRecorder(private val record: AudioRecord) : MicrophoneRecorder {
@@ -990,17 +1002,30 @@ private class PlatformMicrophoneRecorder(private val record: AudioRecord) : Micr
     override val recordingState: Int get() = record.recordingState
     override val audioSessionId: Int get() = record.audioSessionId
 
-    override fun routedDeviceType(): Int? = runCatching { record.routedDevice?.type }.getOrNull()
+    override fun routedDeviceType(): Int? =
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+            runCatching { record.routedDevice?.type }.getOrNull()
+        } else {
+            null
+        }
 
     override fun startRecording() = record.startRecording()
 
     override fun stop() = record.stop()
 
     override fun read(buffer: ByteArray, offset: Int, size: Int): Int =
-        record.read(buffer, offset, size, AudioRecord.READ_BLOCKING)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+            record.read(buffer, offset, size, AudioRecord.READ_BLOCKING)
+        } else {
+            record.read(buffer, offset, size)
+        }
 
     override fun timestamp(into: AudioTimestamp): Boolean =
-        record.getTimestamp(into, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+            record.getTimestamp(into, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS
+        } else {
+            false
+        }
 
     override fun release() = record.release()
 }

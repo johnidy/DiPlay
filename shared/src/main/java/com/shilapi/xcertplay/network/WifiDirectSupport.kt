@@ -3,6 +3,7 @@ package com.shilapi.xcertplay.network
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.wifi.p2p.WifiP2pManager
+import com.shilapi.xcertplay.compat.systemServiceCompat
 import com.shilapi.xcertplay.orchestration.ConnectionFailureCause
 
 /**
@@ -20,7 +21,8 @@ object WifiDirectSupport {
     /** One line for the connection log, so reports show whether the feature flag matches the service. */
     fun diagnostic(context: Context): String = "wifiDirect feature=${hasFeature(context)} manager=${hasManager(context)}"
 
-    private fun hasManager(context: Context): Boolean = context.getSystemService(WifiP2pManager::class.java) != null
+    private fun hasManager(context: Context): Boolean =
+        context.systemServiceCompat(Context.WIFI_P2P_SERVICE, WifiP2pManager::class.java) != null
 
     private fun hasFeature(context: Context): Boolean =
         runCatching { context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT) }.getOrDefault(false)

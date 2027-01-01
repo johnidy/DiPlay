@@ -8,6 +8,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Looper
 import android.util.Log
+import com.shilapi.xcertplay.compat.systemServiceCompat
 import com.shilapi.xcertplay.orchestration.ConnectionFailureCause
 import com.shilapi.xcertplay.orchestration.ManualHotspotBand
 import com.shilapi.xcertplay.orchestration.ManualHotspotSecurity
@@ -50,7 +51,8 @@ class ManualHotspotManager(
     private var confirmed: HotspotSelection? = null
     private var lastSampleLog = emptyList<String>()
     // Null when this Android has no Wi-Fi service (#294); see the class comment.
-    private val wifiManager: WifiManager? = appContext.getSystemService(WifiManager::class.java)
+    private val wifiManager: WifiManager? =
+        appContext.systemServiceCompat(Context.WIFI_SERVICE, WifiManager::class.java)
     private val expectedSsid = ssid
     private val passphrase = passphrase
     private val expectedBand = band

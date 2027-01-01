@@ -51,9 +51,18 @@ object AirPlayCrypto {
                 ?.let(::PlatformChacha)
     }
 
+    /** Optional native ChaCha20-Poly1305 accelerator for platforms without a JCE provider (e.g. Android 4.4). */
+    interface NativeChachaProvider {
+        val name: String
+        fun seal(key: ByteArray, nonce: ByteArray, plaintext: ByteArray, aad: ByteArray): ByteArray
+        fun open(key: ByteArray, nonce: ByteArray, ciphertextAndTag: ByteArray, aad: ByteArray): ByteArray
+    }
+
+    @Volatile var nativeChachaProvider: NativeChachaProvider? = null
+
     /** Implementation used by this thread's last successful operation, for diagnostics. */
     val chachaImplementation: String
-        get() = platformState.get()?.implementation ?: "BouncyCastle"
+        get() = platformState.get()?.implementation ?: nativeChachaProvider?.name ?: "BouncyCastle"
 
     data class X25519KeyPair(val privateKey: ByteArray, val publicKey: ByteArray)
     data class Ed25519KeyPair(val privateKey: ByteArray, val publicKey: ByteArray)
@@ -113,6 +122,7 @@ object AirPlayCrypto {
         plaintext: ByteArray,
         aad: ByteArray = ByteArray(0),
     ): ByteArray = platformChacha(Cipher.ENCRYPT_MODE, key, nonce, plaintext, aad)
+        ?: nativeChachaProvider?.seal(key, nonce, plaintext, aad)
         ?: chachaSealBouncyCastle(key, nonce, plaintext, aad).also {
             platformState.get()?.implementation = "BouncyCastle"
         }
@@ -123,6 +133,7 @@ object AirPlayCrypto {
         ciphertextAndTag: ByteArray,
         aad: ByteArray = ByteArray(0),
     ): ByteArray = platformChacha(Cipher.DECRYPT_MODE, key, nonce, ciphertextAndTag, aad)
+        ?: nativeChachaProvider?.open(key, nonce, ciphertextAndTag, aad)
         ?: chachaOpenBouncyCastle(key, nonce, ciphertextAndTag, aad).also {
             platformState.get()?.implementation = "BouncyCastle"
         }

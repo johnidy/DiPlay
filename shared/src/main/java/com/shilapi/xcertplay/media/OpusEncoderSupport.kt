@@ -2,6 +2,7 @@ package com.shilapi.xcertplay.media
 
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.Build
 
 /**
  * Whether this head unit can encode Opus for the CarPlay microphone uplink.
@@ -29,10 +30,12 @@ object OpusEncoderSupport {
         }.getOrDefault(false)
     }
 
-    private fun platformAvailable(): Boolean =
-        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+    private fun platformAvailable(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return false
+        return MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
             info.isEncoder && info.supportedTypes.any {
                 it.equals(MediaFormat.MIMETYPE_AUDIO_OPUS, ignoreCase = true)
             }
         }
+    }
 }

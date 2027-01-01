@@ -18,7 +18,9 @@ import android.provider.Settings
 import android.util.Log
 import androidx.annotation.RequiresApi
 import com.shilapi.xcertplay.compat.closeCompat
+import com.shilapi.xcertplay.compat.hasPermissionCompat
 import com.shilapi.xcertplay.compat.isLocationEnabledCompat
+import com.shilapi.xcertplay.compat.systemServiceCompat
 import com.shilapi.xcertplay.transport.Iap2WirelessSecurity
 import java.io.IOException
 import java.net.Inet4Address
@@ -47,7 +49,7 @@ class WifiP2pGroupManager(
         require(WifiP2pChannels.isValid(preferredChannel)) { "Unsupported Wi-Fi Direct channel: $preferredChannel" }
     }
     private val appContext = context.applicationContext
-    private val p2pManager = appContext.getSystemService(WifiP2pManager::class.java)
+    private val p2pManager = appContext.systemServiceCompat(Context.WIFI_P2P_SERVICE, WifiP2pManager::class.java)
         ?: throw WifiDirectSupport.unsupported()
     private val stateLock = Object()
     // The legacy channel API changes shared supplicant state, rather than this Channel object.
@@ -741,23 +743,32 @@ class WifiP2pGroupManager(
 
     @Suppress("DEPRECATION")
     private fun readStation(): Station = runCatching {
-        val info = appContext.getSystemService(WifiManager::class.java)?.connectionInfo
-        Station(info?.supplicantState, info?.frequency?.takeIf { it > 0 })
+        val info = appContext.systemServiceCompat(Context.WIFI_SERVICE, WifiManager::class.java)?.connectionInfo
+        val freq = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            info?.frequency?.takeIf { it > 0 }
+        } else {
+            null
+        }
+        Station(info?.supplicantState, freq)
     }.getOrDefault(Station(null, null))
 
     /** Returns false only when Wi-Fi is on and reports no 5 GHz band; it also reads false while Wi-Fi is off. */
     private fun checkPrerequisites(station: Station): Boolean {
-        val wifi = appContext.getSystemService(WifiManager::class.java)
-        val fiveGhzSupported = runCatching { wifi?.is5GHzBandSupported }.getOrNull()
+        val wifi = appContext.systemServiceCompat(Context.WIFI_SERVICE, WifiManager::class.java)
+        val fiveGhzSupported = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            runCatching { wifi?.is5GHzBandSupported }.getOrNull()
+        } else {
+            null
+        }
         val wifiEnabled = runCatching { wifi?.isWifiEnabled }.getOrNull()
         val locationEnabled = runCatching {
-            appContext.getSystemService(LocationManager::class.java)?.isLocationEnabledCompat()
+            appContext.systemServiceCompat(Context.LOCATION_SERVICE, LocationManager::class.java)?.isLocationEnabledCompat()
         }.getOrNull()
         val required = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES
             else Manifest.permission.ACCESS_FINE_LOCATION
-        val granted = appContext.checkSelfPermission(required) == PackageManager.PERMISSION_GRANTED
+        val granted = appContext.hasPermissionCompat(required)
         val locationAccessMode = if (Build.VERSION.SDK_INT in 29..32) runCatching {
-            appContext.getSystemService(AppOpsManager::class.java)?.unsafeCheckOpNoThrow(
+            appContext.systemServiceCompat(Context.APP_OPS_SERVICE, AppOpsManager::class.java)?.unsafeCheckOpNoThrow(
                 AppOpsManager.OPSTR_FINE_LOCATION, android.os.Process.myUid(), appContext.packageName)
         }.getOrNull() else null
         diagnostic("Wi-Fi P2P preflight wifiEnabled=$wifiEnabled locationEnabled=$locationEnabled permissionGranted=$granted locationAccessMode=${locationAccessMode ?: "unknown"} stationMHz=${station.alignmentFrequency ?: "unknown"} stationState=${station.state ?: "unknown"} reportedStationMHz=${station.reportedFrequency ?: "unknown"} fiveGhzSupported=${fiveGhzSupported ?: "unknown"}")

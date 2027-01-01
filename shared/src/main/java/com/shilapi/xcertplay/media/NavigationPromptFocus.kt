@@ -3,12 +3,16 @@ package com.shilapi.xcertplay.media
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.annotation.RequiresApi
 import com.shilapi.xcertplay.compat.AudioFocusRequestCompat
+import com.shilapi.xcertplay.compat.LegacyStreamAudioFocus
 
 /** The attributes the navigation renderer plays with, for a focus request made before its track exists. */
+@RequiresApi(Build.VERSION_CODES.LOLLIPOP)
 internal fun navigationRouteAttributes(navigationChannel: Int): AudioAttributes =
     LegacyAudioFallback.attributes(navigationChannel) ?: AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
@@ -27,7 +31,7 @@ internal class NavigationPromptFocus(
     context: Context?,
     private val promptFocusEnabled: Boolean,
     private val audioFocusEnabled: Boolean,
-    private val attributes: () -> AudioAttributes,
+    private val attributes: () -> Any?,
     private val report: (String) -> Unit = {},
     private val releaseDelayMillis: Long = RELEASE_DELAY_MILLIS,
     private val timeoutMillis: Long = TIMEOUT_MILLIS,
@@ -37,7 +41,7 @@ internal class NavigationPromptFocus(
     private val listener = AudioManager.OnAudioFocusChangeListener { change ->
         runCatching { report("Audio: navigation prompt focus change=$change") }
     }
-    private var request: AudioFocusRequestCompat? = null
+    private var request: Any? = null
     private var pendingRelease: Runnable? = null
     private var skipReported = false
     private var closed = false
@@ -73,19 +77,36 @@ internal class NavigationPromptFocus(
     }
 
     private fun requestFocus(manager: AudioManager): Boolean {
-        val routeAttributes = attributes()
-        val next = AudioFocusRequestCompat(
-            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK, routeAttributes, listener, handler,
-        )
-        val result = runCatching { next.request(manager) }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+        val (handle, result, detail) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            NavigationPromptFocusApi21.request(manager, attributes(), listener, handler)
+        } else {
+            val next = LegacyStreamAudioFocus(
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+                AudioManager.STREAM_MUSIC,
+                listener,
+                handler,
+            )
+            val grantedResult = runCatching { next.request(manager) }
+                .getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+            Triple(next as Any, grantedResult, "streamType=${AudioManager.STREAM_MUSIC}")
+        }
         val granted = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        if (granted) request = next else runCatching { next.abandon(manager) }
+        if (granted) request = handle else abandonHandle(handle, manager)
         val line = "Audio: navigation prompt focus requested gain=${AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK} " +
-            "usage=${routeAttributes.usage} contentType=${routeAttributes.contentType} granted=$result"
+            "$detail granted=$result"
         Log.i(TAG, line)
         runCatching { report(line) }
         return granted
     }
+
+    private fun abandonHandle(handle: Any, manager: AudioManager): Int? =
+        if (handle is LegacyStreamAudioFocus) {
+            runCatching { handle.abandon(manager) }.getOrNull()
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            NavigationPromptFocusApi21.abandon(handle, manager)
+        } else {
+            null
+        }
 
     private fun scheduleRelease(reason: String, delayMillis: Long) {
         cancelRelease()
@@ -109,7 +130,7 @@ internal class NavigationPromptFocus(
         cancelRelease()
         val held = request ?: return
         request = null
-        val result = manager?.let { runCatching { held.abandon(it) }.getOrNull() }
+        val result = manager?.let { abandonHandle(held, it) }
         val line = "Audio: navigation prompt focus released reason=$reason result=$result"
         Log.i(TAG, line)
         runCatching { report(line) }
@@ -122,4 +143,24 @@ internal class NavigationPromptFocus(
         /** Longest hold without unduckAudio; reported prompts lasted up to about 15 s. */
         const val TIMEOUT_MILLIS = 30_000L
     }
+}
+
+@RequiresApi(Build.VERSION_CODES.LOLLIPOP)
+private object NavigationPromptFocusApi21 {
+    fun request(
+        manager: AudioManager,
+        rawAttributes: Any?,
+        listener: AudioManager.OnAudioFocusChangeListener,
+        handler: Handler,
+    ): Triple<Any, Int, String> {
+        val routeAttributes = rawAttributes as AudioAttributes
+        val next = AudioFocusRequestCompat(
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK, routeAttributes, listener, handler,
+        )
+        val result = runCatching { next.request(manager) }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+        return Triple(next, result, "usage=${routeAttributes.usage} contentType=${routeAttributes.contentType}")
+    }
+
+    fun abandon(handle: Any, manager: AudioManager): Int? =
+        runCatching { (handle as AudioFocusRequestCompat).abandon(manager) }.getOrNull()
 }

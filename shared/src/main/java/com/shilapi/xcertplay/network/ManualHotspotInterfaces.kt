@@ -8,6 +8,7 @@ import android.net.TetheringInterface
 import android.net.TetheringManager
 import android.os.Build
 import androidx.annotation.RequiresApi
+import com.shilapi.xcertplay.compat.systemServiceCompat
 import java.io.Closeable
 import java.io.File
 import java.net.Inet4Address
@@ -20,7 +21,7 @@ internal class ManualHotspotInterfaces(
     private val onDiagnostic: (String) -> Unit = {},
     private val configuredInterface: String? = null,
 ) : Closeable {
-    private val connectivity = context.getSystemService(ConnectivityManager::class.java)
+    private val connectivity = context.systemServiceCompat(Context.CONNECTIVITY_SERVICE, ConnectivityManager::class.java)
     private val publicTethering = if (Build.VERSION.SDK_INT >= 36) PublicTethering(context) else null
     private var lastLegacyDiagnostic: String? = null
     private var lastOwnershipDiagnostic: String? = null

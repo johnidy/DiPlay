@@ -21,6 +21,9 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import com.shilapi.xcertplay.BluetoothDiagnosticSnapshot
+import com.shilapi.xcertplay.compat.hasPermissionCompat
+import com.shilapi.xcertplay.compat.noBackupFilesDirCompat
+import com.shilapi.xcertplay.compat.systemServiceCompat
 import android.provider.Settings
 import android.util.Log
 import com.shilapi.xcertplay.airplay.AirPlayListenerIdentity
@@ -222,9 +225,9 @@ class CarPlayController(
     private val appContext = context.applicationContext
     val diagnosticAttempt = diagnosticAttempts.incrementAndGet()
     private val diagnosticRun = AtomicInteger()
-    private val usbManager: UsbManager? = context.getSystemService(UsbManager::class.java)
+    private val usbManager: UsbManager? = context.systemServiceCompat(Context.USB_SERVICE, UsbManager::class.java)
     private fun currentBluetoothAdapter(): BluetoothAdapter? =
-        runCatching { appContext.getSystemService(BluetoothManager::class.java)?.adapter }
+        runCatching { appContext.systemServiceCompat(Context.BLUETOOTH_SERVICE, BluetoothManager::class.java)?.adapter }
             .getOrNull() ?: runCatching { BluetoothAdapter.getDefaultAdapter() }.getOrNull()
 
     private fun awaitBluetoothEnabled(adapter: BluetoothAdapter, timeoutMillis: Long = 3_000L): Boolean {
@@ -1150,7 +1153,7 @@ class CarPlayController(
         availabilityPollGeneration.incrementAndGet()
         phase = Phase.MFI
         onStatus(CarPlayStatus.DiscoveringMfi)
-        val offlineDirectory = java.io.File(appContext.noBackupFilesDir, LocalMfiAuthenticationClient.DIRECTORY)
+        val offlineDirectory = java.io.File(appContext.noBackupFilesDirCompat(), LocalMfiAuthenticationClient.DIRECTORY)
         when (config.mfiTarget) {
             MfiTarget.LOCAL -> openLocalMfi(offlineDirectory)
             MfiTarget.USB_CH341 -> {
@@ -3305,7 +3308,7 @@ class CarPlayController(
     private fun logBluetoothConnectionSnapshot(device: BluetoothDevice, point: String) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                appContext.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+                !appContext.hasPermissionCompat(Manifest.permission.BLUETOOTH_CONNECT)
             ) {
                 connectionDiagnostic("Bluetooth snapshot point=$point unavailable reason=connect-permission")
                 return

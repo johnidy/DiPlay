@@ -59,3 +59,27 @@ class AudioFocusRequestCompat(
         }
     }
 }
+
+/**
+ * Stream-based audio focus handle that never references [AudioAttributes] or [AudioFocusRequest],
+ * so Dalvik on API 19 (Android 4.4) can load and use it without [NoClassDefFoundError].
+ */
+internal class LegacyStreamAudioFocus(
+    private val gain: Int,
+    private val streamType: Int,
+    private val listener: AudioManager.OnAudioFocusChangeListener,
+    private val handler: Handler,
+) {
+    private val forwardedListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (Looper.myLooper() == handler.looper) listener.onAudioFocusChange(change)
+        else handler.post { listener.onAudioFocusChange(change) }
+    }
+
+    @Suppress("DEPRECATION")
+    fun request(manager: AudioManager): Int =
+        manager.requestAudioFocus(forwardedListener, streamType, gain)
+
+    @Suppress("DEPRECATION")
+    fun abandon(manager: AudioManager): Int =
+        manager.abandonAudioFocus(forwardedListener)
+}

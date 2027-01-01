@@ -65,16 +65,19 @@ object MtkDecoderTuning {
     private fun candidates(mime: String): List<MtkDecoderCandidate> =
         candidatesByMime.getOrPut(mime.lowercase()) { listCandidates(mime) }
 
-    private fun listCandidates(mime: String): List<MtkDecoderCandidate> = runCatching {
-        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.mapNotNull { info ->
-            if (info.isEncoder || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isAlias) ||
-                info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) return@mapNotNull null
-            val lowLatency = runCatching {
-                info.getCapabilitiesForType(mime).isFeatureSupported("low-latency")
-            }.getOrDefault(false)
-            MtkDecoderCandidate(info.name, lowLatency)
-        }
-    }.getOrDefault(emptyList())
+    private fun listCandidates(mime: String): List<MtkDecoderCandidate> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return emptyList()
+        return runCatching {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.mapNotNull { info ->
+                if (info.isEncoder || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isAlias) ||
+                    info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) return@mapNotNull null
+                val lowLatency = runCatching {
+                    info.getCapabilitiesForType(mime).isFeatureSupported("low-latency")
+                }.getOrDefault(false)
+                MtkDecoderCandidate(info.name, lowLatency)
+            }
+        }.getOrDefault(emptyList())
+    }
 }
 
 internal data class MtkDecoderCandidate(val name: String, val lowLatency: Boolean = false)

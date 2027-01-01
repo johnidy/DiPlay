@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Surface
+import androidx.annotation.RequiresApi
 import com.shilapi.xcertplay.airplay.AudioCodecKind
 import com.shilapi.xcertplay.airplay.AudioFormat
 import com.shilapi.xcertplay.airplay.AudioStreamId
@@ -24,9 +25,12 @@ import com.shilapi.xcertplay.airplay.MicrophoneConfig
 import com.shilapi.xcertplay.airplay.VideoCodec
 import com.shilapi.xcertplay.airplay.toHexString
 import com.shilapi.xcertplay.compat.AudioFocusRequestCompat
+import com.shilapi.xcertplay.compat.LegacyStreamAudioFocus
+import com.shilapi.xcertplay.compat.systemServiceCompat
 import com.shilapi.xcertplay.hud.BydBluetoothSuspend
 import java.io.Closeable
 import java.nio.ByteBuffer
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.Executors
@@ -36,8 +40,40 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.TimeUnit
 
 /** AudioTrack's attributes getter is only available from Android 10. */
+@RequiresApi(Build.VERSION_CODES.LOLLIPOP)
 internal fun audioTrackAttributesForFocus(track: AudioTrack, configured: AudioAttributes): AudioAttributes =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) track.audioAttributes else configured
+
+@Suppress("DEPRECATION")
+private fun codecInputBufferCompat(codec: MediaCodec, index: Int): ByteBuffer? =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        codec.getInputBuffer(index)
+    } else {
+        codec.inputBuffers.getOrNull(index)
+    }
+
+@Suppress("DEPRECATION")
+private fun codecOutputBufferCompat(codec: MediaCodec, index: Int): ByteBuffer? =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        codec.getOutputBuffer(index)
+    } else {
+        codec.outputBuffers.getOrNull(index)
+    }
+
+private fun AudioTrack.underrunCountCompat(): Int =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) underrunCount else 0
+
+private fun routedDeviceTypeCompat(track: AudioTrack?): Int? =
+    if (track != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        AudioTrackApi23.routedDeviceType(track)
+    } else {
+        null
+    }
+
+private fun legacyStreamTypeFor(channel: AudioChannel): Int = when (channel) {
+    AudioChannel.PHONE -> AudioManager.STREAM_VOICE_CALL
+    else -> AudioManager.STREAM_MUSIC
+}
 
 /** Owns one focus request for all eligible tracks in a CarPlay sink. */
 internal class AudioFocusCoordinator(
@@ -48,11 +84,16 @@ internal class AudioFocusCoordinator(
     /** A change Android sent to this coordinator's own music request, outside its monitor; not external changes. */
     private val onMediaFocusChange: (Int) -> Unit = {},
 ) {
-    private data class Entry(val channel: AudioChannel, val attributes: AudioAttributes, var appliedVolume: Float = FULL_VOLUME)
+    private data class Entry(
+        val channel: AudioChannel,
+        val attributes: Any?,
+        val streamType: Int,
+        var appliedVolume: Float = FULL_VOLUME,
+    )
 
     private val manager = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val active = LinkedHashMap<AudioTrack, Entry>()
-    private var request: AudioFocusRequestCompat? = null
+    private var request: Any? = null
     private var requestedChannel: AudioChannel? = null
     private var mediaVolume = FULL_VOLUME
     private var closed = false
@@ -97,10 +138,20 @@ internal class AudioFocusCoordinator(
             requestedChannel
         }
 
+    @RequiresApi(Build.VERSION_CODES.LOLLIPOP)
     @Synchronized
     fun acquire(track: AudioTrack, channel: AudioChannel, attributes: AudioAttributes) {
+        acquireInternal(track, channel, attributes, legacyStreamTypeFor(channel))
+    }
+
+    @Synchronized
+    fun acquireLegacy(track: AudioTrack, channel: AudioChannel, streamType: Int) {
+        acquireInternal(track, channel, null, streamType)
+    }
+
+    private fun acquireInternal(track: AudioTrack, channel: AudioChannel, attributes: Any?, streamType: Int) {
         if (closed || !enabled || manager == null || channel == AudioChannel.NAVIGATION) return
-        active[track] = Entry(channel, attributes)
+        active[track] = Entry(channel, attributes, streamType)
         refreshRequest()
         applyMediaVolume(track, active.getValue(track))
     }
@@ -142,12 +193,12 @@ internal class AudioFocusCoordinator(
             request = null
             requestedChannel = null
             mediaVolume = FULL_VOLUME
-            manager?.let { abandoned?.abandon(it) }
+            manager?.let { if (abandoned != null) abandonFocusHandle(abandoned, it) }
             return
         }
         if (request != null && requestedChannel == primary.channel) return
         focusGeneration += 1
-        manager?.let { request?.abandon(it) }
+        manager?.let { mgr -> request?.let { abandonFocusHandle(it, mgr) } }
         val gain = when (primary.channel) {
             AudioChannel.MEDIA -> AudioManager.AUDIOFOCUS_GAIN
             AudioChannel.PHONE -> AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
@@ -156,15 +207,37 @@ internal class AudioFocusCoordinator(
         }
         listenerGeneration = focusGeneration
         currentListener = listenerFor(focusGeneration)
-        val next = AudioFocusRequestCompat(gain, primary.attributes, currentListener, Handler(Looper.getMainLooper()))
+        val handler = Handler(Looper.getMainLooper())
+        val next: Any = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && primary.attributes != null) {
+            AudioFocusApi21.create(gain, primary.attributes, currentListener, handler)
+        } else {
+            LegacyStreamAudioFocus(gain, primary.streamType, currentListener, handler)
+        }
         request = next
         requestedChannel = primary.channel
-        val result = manager?.let(next::request)
+        val result = manager?.let { requestFocusHandle(next, it) }
         if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) setMediaVolume(FULL_VOLUME)
         val line = "Audio: focus requested channel=${primary.channel.reportName()} gain=$gain granted=$result " +
             "activeTracks=${active.size}"
         Log.i(TAG, line)
         runCatching { report(line) }
+    }
+
+    private fun requestFocusHandle(handle: Any, manager: AudioManager): Int =
+        if (handle is LegacyStreamAudioFocus) {
+            handle.request(manager)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            AudioFocusApi21.request(handle, manager)
+        } else {
+            AudioManager.AUDIOFOCUS_REQUEST_FAILED
+        }
+
+    private fun abandonFocusHandle(handle: Any, manager: AudioManager) {
+        if (handle is LegacyStreamAudioFocus) {
+            handle.abandon(manager)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            AudioFocusApi21.abandon(handle, manager)
+        }
     }
 
     private fun setMediaVolume(volume: Float) {
@@ -256,7 +329,7 @@ class AndroidMediaSink(
     private val callEchoReferences = ConcurrentHashMap<AudioStreamId, EchoReference>()
     private val appContext = context?.applicationContext
     private val ambientSinkToken = AmbientMusicController.openSink(appContext, onAudioDiagnostic)
-    private val audioManager = appContext?.getSystemService(AudioManager::class.java)
+    private val audioManager = appContext?.systemServiceCompat(Context.AUDIO_SERVICE, AudioManager::class.java)
     private val audioFocusCoordinator = AudioFocusCoordinator(
         appContext,
         audioFocusEnabled,
@@ -269,7 +342,13 @@ class AndroidMediaSink(
         appContext,
         promptFocusEnabled = navigationPromptAudioFocus,
         audioFocusEnabled = audioFocusEnabled,
-        attributes = { navigationRouteAttributes(navigationChannel) },
+        attributes = {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                navigationRouteAttributes(navigationChannel)
+            } else {
+                null
+            }
+        },
         report = onAudioDiagnostic,
     )
 
@@ -303,7 +382,7 @@ class AndroidMediaSink(
     private val videoReleasedListeners = ArrayList<() -> Unit>()
     // Closed decoders whose workers may still hold a codec on a surface until they exit; a surface
     // detach also waits for them.
-    private val closingVideoDecoders = ConcurrentHashMap.newKeySet<VideoDecoder>()
+    private val closingVideoDecoders = Collections.newSetFromMap(ConcurrentHashMap<VideoDecoder, Boolean>())
     // How long a surface detach waits for decoders to confirm, and then for an unconfirmed one to exit
     // after it is closed. Variables so tests can shorten them.
     internal var detachTimeoutNanos = 2_000_000_000L
@@ -1683,16 +1762,23 @@ private class VideoDecoder(
             when (outcome) {
                 DetachOutcome.NOT_RENDERING -> Unit
                 DetachOutcome.PARKED -> {
-                    val consumer = parking ?: ParkingOutput(width, height).also { parking = it }
-                    try {
-                        checkNotNull(decoder).setOutputSurface(consumer.surface)
-                        outputSurface = consumer.surface
-                        Log.i(TAG, "video decoder parked off screen")
-                    } catch (error: Exception) {
-                        Log.w(TAG, "video decoder could not park; releasing it", error)
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
                         outcome = DetachOutcome.RELEASED
                         outputSurface = null
                         releaseDecoder()
+                        Log.i(TAG, "video decoder detached from surface")
+                    } else {
+                        val consumer = parking ?: ParkingOutput(width, height).also { parking = it }
+                        try {
+                            checkNotNull(decoder).setOutputSurface(consumer.surface)
+                            outputSurface = consumer.surface
+                            Log.i(TAG, "video decoder parked off screen")
+                        } catch (error: Exception) {
+                            Log.w(TAG, "video decoder could not park; releasing it", error)
+                            outcome = DetachOutcome.RELEASED
+                            outputSurface = null
+                            releaseDecoder()
+                        }
                     }
                 }
                 DetachOutcome.RELEASED -> {
@@ -1721,7 +1807,7 @@ private class VideoDecoder(
             return
         }
         val codec = decoder
-        if (codec != null) {
+        if (codec != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             try {
                 codec.setOutputSurface(surface)
                 Log.i(TAG, "video decoder output surface updated")
@@ -1775,7 +1861,7 @@ private class VideoDecoder(
             recover("video decoder input stalled")
             return
         }
-        val input = checkNotNull(codec.getInputBuffer(index)) { "Decoder input buffer unavailable" }
+        val input = checkNotNull(codecInputBufferCompat(codec, index)) { "Decoder input buffer unavailable" }
         input.clear()
         if (annexB.size <= input.remaining()) {
             input.put(annexB)
@@ -1866,7 +1952,8 @@ private class VideoDecoder(
                     stats.onPacingDelay(delay.nanos)
                     localNs + delay.nanos
                 } else 0L
-                val scheduled = targetNs - now in 1..MAX_PACING_AHEAD_NS
+                val scheduled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP &&
+                    targetNs - now in 1..MAX_PACING_AHEAD_NS
                 if (scheduled) {
                     codec.releaseOutputBuffer(index, targetNs)
                 } else {
@@ -2049,7 +2136,8 @@ private class AudioRenderer(
     private val pcmChannels = if (format.channels >= 2) 2 else 1
     private val voiceFilter = if (voiceFilter && format.sampleRate > 0) VoiceFilter(format.sampleRate, pcmChannels) else null
 
-    private var trackAttributes: AudioAttributes? = null
+    private var trackAttributes: Any? = null
+    private var trackBufferBytes = 0
     private var mappedChannel: AudioChannel? = null
     private val navigationPlaybackToken = NavigationPlayback.open()
     private var actualLegacyStreamType: Int? = null
@@ -2066,6 +2154,8 @@ private class AudioRenderer(
     @Volatile private var running = true
     @Volatile private var started = false
     private var codec: MediaCodec? = null
+    private var softwareOpusDecoder: org.concentus.OpusDecoder? = null
+    private var opusPcmShorts: ShortArray? = null
     @Volatile private var track: AudioTrack? = null
     @Volatile private var navigationAttenuationDb = 0
     private var appliedNavigationAttenuationDb: Int? = null
@@ -2127,7 +2217,7 @@ private class AudioRenderer(
     private var clockTrim: MediaClockTrim? = null
     /** Called when this call's track is routed to the earpiece; the sink moves the call to the loudspeaker. */
     @Volatile var onRoutedToEarpiece: (() -> Unit)? = null
-    private var routingListener: AudioRouting.OnRoutingChangedListener? = null
+    private var routingListener: Any? = null
     private var lastPcmWriteNs = 0L
     private var rebufferCount = 0
     private var rebufferPauseReportCount = 0
@@ -2285,6 +2375,10 @@ private class AudioRenderer(
     }
 
     private fun configureCodec(mime: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP && mime == MediaFormat.MIMETYPE_AUDIO_OPUS) {
+            configureSoftwareOpusDecoder()
+            return
+        }
         diagnosticStage = "decoder-format"
         val mediaFormat = MediaFormat().apply {
             setString(MediaFormat.KEY_MIME, mime)
@@ -2328,6 +2422,51 @@ private class AudioRenderer(
         }
     }
 
+    private fun configureSoftwareOpusDecoder() {
+        diagnosticStage = "decoder-create"
+        try {
+            softwareOpusDecoder = org.concentus.OpusDecoder(format.sampleRate, pcmChannels)
+            opusPcmShorts = ShortArray(MAX_OPUS_FRAME_SAMPLES * pcmChannels)
+            Log.i(TAG, "audio decoder configured mime=audio/opus name=concentus-software rate=${format.sampleRate} ch=$pcmChannels")
+            runCatching {
+                report("Audio: decoder ready audioType=${format.audioType} codec=${format.codec} name=concentus-software")
+            }
+        } catch (error: Exception) {
+            Log.e(TAG, "software Opus decoder configuration failed", error)
+            reportFailure(error)
+            softwareOpusDecoder = null
+            opusPcmShorts = null
+        }
+    }
+
+    private fun decodeSoftwareOpus(accessUnit: ByteArray) {
+        val decoder = softwareOpusDecoder ?: run { decoderUnavailablePackets++; return }
+        val shorts = opusPcmShorts ?: ShortArray(MAX_OPUS_FRAME_SAMPLES * pcmChannels).also { opusPcmShorts = it }
+        diagnosticStage = "decoder-input"
+        val decodedSamples = try {
+            decoder.decode(accessUnit, 0, accessUnit.size, shorts, 0, MAX_OPUS_FRAME_SAMPLES, false)
+        } catch (error: Throwable) {
+            inputDropped++
+            if (inputDropped == 1) {
+                Log.w(TAG, "software Opus decode failed bytes=${accessUnit.size}", error)
+            }
+            return
+        }
+        inputQueued++
+        if (decodedSamples <= 0) return
+        val totalSamples = decodedSamples * pcmChannels
+        val pcmBytes = totalSamples * 2
+        if (pcmBytes > pcm.size) pcm = ByteArray(pcmBytes)
+        var outIndex = 0
+        for (i in 0 until totalSamples) {
+            val s = shorts[i].toInt()
+            pcm[outIndex++] = (s and 0xff).toByte()
+            pcm[outIndex++] = ((s shr 8) and 0xff).toByte()
+        }
+        outputBuffers++
+        writePcm(pcm, 0, pcmBytes)
+    }
+
     private fun createTrack() {
         diagnosticStage = "track-buffer-size"
         val encoding = AndroidAudioFormat.ENCODING_PCM_16BIT
@@ -2345,73 +2484,76 @@ private class AudioRenderer(
         mappedChannel = selection.channel
         val streamOverride = channelOverride(selection.channel)
         actualLegacyStreamType = streamOverride.takeIf { it != 0 }
-        var attributes = audioAttributesFor(selection, streamOverride)
-        trackAttributes = attributes
         val plan = MediaAudioBuffer.plan(streamChannel() == AudioChannel.MEDIA,
             format.sampleRate, format.channels, minBuffer, mediaBufferMillis, callBufferMillis)
         bytesPerSecond = format.sampleRate * frameBytes
         val built: AudioTrack
         var routeLabel: String
+        var routeUsageDesc = "legacy"
+        var routeContentDesc = "legacy"
         diagnosticStage = "track-build"
-        if (streamOverride == 0) {
-            attributes = audioAttributesFor(selection)
-            routeLabel = "usage"
-            built = AudioTrack.Builder()
-                .setAudioAttributes(attributes)
-                .setAudioFormat(pcmFormat(encoding, channelMask))
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setBufferSizeInBytes(plan.trackBufferBytes)
-                .build()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
+            trackAttributes = null
+            val streamType = if (streamOverride != 0) streamOverride else legacyStreamTypeFor(selection.channel)
+            routeLabel = "legacyStreamType=$streamType"
+            @Suppress("DEPRECATION")
+            built = AudioTrack(
+                streamType,
+                format.sampleRate,
+                channelMask,
+                encoding,
+                plan.trackBufferBytes,
+                AudioTrack.MODE_STREAM,
+            )
         } else {
-            val streamType = streamOverride
-            routeLabel = "streamType=$streamType"
-            built = LegacyAudioFallback.build(
-                createLegacy = {
-                    AudioTrack(streamType, format.sampleRate, channelMask, encoding,
-                        plan.trackBufferBytes, AudioTrack.MODE_STREAM)
-                },
-                isInitialized = { it.state == AudioTrack.STATE_INITIALIZED },
-                release = { it.release() },
-                createFallback = {
+            val result = AudioTrackApi21.createTrack(
+                selection = selection,
+                streamOverride = streamOverride,
+                sampleRate = format.sampleRate,
+                channelMask = channelMask,
+                encoding = encoding,
+                trackBufferBytes = plan.trackBufferBytes,
+                onFallback = {
                     diagnosticStage = "track-fallback-build"
-                    routeLabel = "streamType=$streamType(fallback=usage)"
                     actualLegacyStreamType = null
-                    Log.w(TAG, "streamType=$streamType rejected by this ROM; falling back to usage-based track")
-                    attributes = audioAttributesFor(selection)
-                    AudioTrack.Builder()
-                        .setAudioAttributes(attributes)
-                        .setAudioFormat(pcmFormat(encoding, channelMask))
-                        .setTransferMode(AudioTrack.MODE_STREAM)
-                        .setBufferSizeInBytes(plan.trackBufferBytes)
-                        .build()
+                    Log.w(TAG, "streamType=$streamOverride rejected by this ROM; falling back to usage-based track")
                 },
             )
+            built = result.track
+            routeLabel = result.routeLabel
+            routeUsageDesc = result.usage.toString()
+            routeContentDesc = result.contentType.toString()
+            diagnosticStage = "track-attributes"
+            trackAttributes = result.focusAttributes
         }
         track = built
-        if (mappedChannel == AudioChannel.PHONE) {
-            val listener = AudioRouting.OnRoutingChangedListener { routing -> checkCallRoute(routing.routedDevice) }
-            if (runCatching { built.addOnRoutingChangedListener(listener, Handler(Looper.getMainLooper())) }.isSuccess) {
-                routingListener = listener
-            }
+        if (mappedChannel == AudioChannel.PHONE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            routingListener = AudioTrackApi24.addRoutingListener(built, ::checkCallRouteType)
         }
         applyNavigationAttenuation()
         // A rebuild passes the lamps on itself, once it knows which track stays; see reopenAmbient().
         if (ambientMedia && !rebuildPending) {
             ambientRendererToken = AmbientMusicController.openRenderer(ambientSinkToken, ambientEnvelope) { ambientPlayback(built) }
         }
-        diagnosticStage = "track-attributes"
-        trackAttributes = audioTrackAttributesForFocus(built, attributes)
         diagnosticStage = "track-capacity"
-        val capacityBytes = built.bufferSizeInFrames * frameBytes
+        val capacityBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            built.bufferSizeInFrames * frameBytes
+        } else {
+            plan.trackBufferBytes
+        }
+        trackBufferBytes = capacityBytes
         startThresholdBytes = MediaAudioBuffer.startBytesFor(plan.startBytes, capacityBytes, PREBUFFER_WRITE_CHUNK_BYTES)
         if (streamChannel() == AudioChannel.MEDIA && trackStall == null) trackStall = MediaTrackStall()
         // Only music plays long enough for the clocks to drift apart; calls keep their echo reference exact.
         clockTrim = if (streamChannel() == AudioChannel.MEDIA) MediaClockTrim(format.sampleRate, (startThresholdBytes / frameBytes).toLong(),
             measuresTarget = true) else null
         val trackMetadata = runCatching {
-            "api=${Build.VERSION.SDK_INT} trackState=${built.state} trackRate=${built.sampleRate} " +
-                "usage=${trackAttributes?.usage} contentType=${trackAttributes?.contentType} " +
-                "attributesSource=${if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) "track" else "configured"}"
+            val attrSummary = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                AudioTrackApi21.attributesMetadata(trackAttributes)
+            } else {
+                "usage=legacy contentType=legacy attributesSource=legacy"
+            }
+            "api=${Build.VERSION.SDK_INT} trackState=${built.state} trackRate=${built.sampleRate} $attrSummary"
         }.getOrDefault("api=${Build.VERSION.SDK_INT} trackMetadata=unavailable")
         report("Audio: ready audioType=${format.audioType} codec=${format.codec} " +
             "rate=${format.sampleRate} channels=${format.channels} " +
@@ -2430,8 +2572,8 @@ private class AudioRenderer(
             TAG,
             "audio route type=${format.payloadType} audioType=${format.audioType} " +
                 "mode=${if (advancedAudioChannelMapping) AudioChannelMappingMode.AUTOMOTIVE_BUS else AudioChannelMappingMode.MOBILE_COMPATIBLE} " +
-                "channel=${selection.channel} usage=${usageFor(selection.channel)} " +
-                "contentType=${contentTypeFor(selection.contentType)} " +
+                "channel=${selection.channel} usage=$routeUsageDesc " +
+                "contentType=$routeContentDesc " +
                 "streamOverride=$streamOverride " +
                 "focus=${if (audioFocusEnabled) "on" else "off"}",
         )
@@ -2494,11 +2636,6 @@ private class AudioRenderer(
         NavigationAudioGain.scalePcm16(data, offset, length, callAttenuationDb)
     }
 
-    private fun audioAttributesFor(
-        selection: AudioChannelSelection,
-        streamOverride: Int,
-    ): AudioAttributes = LegacyAudioFallback.attributes(streamOverride) ?: audioAttributesFor(selection)
-
     private fun mappedSelection(): AudioChannelSelection {
         val mode = if (advancedAudioChannelMapping) {
             AudioChannelMappingMode.AUTOMOTIVE_BUS
@@ -2519,12 +2656,6 @@ private class AudioRenderer(
      */
     private fun streamChannel(): AudioChannel? = if (speakerphoneCall) AudioChannel.PHONE else mappedChannel
 
-    private fun audioAttributesFor(selection: AudioChannelSelection): AudioAttributes =
-        AudioAttributes.Builder()
-            .setUsage(usageFor(selection.channel))
-            .setContentType(contentTypeFor(selection.contentType))
-            .build()
-
     /**
      * Shares a sink-level focus request across all active non-navigation renderers.
      * Navigation guidance takes no focus here: it overlays media without ducking it. The opt-in
@@ -2532,23 +2663,26 @@ private class AudioRenderer(
      */
     private fun requestAudioFocus() {
         val channel = streamChannel() ?: return
-        val attributes = trackAttributes ?: return
         if (channel == AudioChannel.NAVIGATION) {
             Log.i(TAG, "audio focus skipped channel=NAVIGATION; overlays without ducking")
             return
         }
-        track?.let { audioFocusCoordinator.acquire(it, channel, attributes) }
+        val currentTrack = track ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            val attributes = trackAttributes ?: return
+            AudioTrackApi21.acquireFocus(audioFocusCoordinator, currentTrack, channel, attributes)
+        } else {
+            audioFocusCoordinator.acquireLegacy(
+                currentTrack,
+                channel,
+                actualLegacyStreamType ?: legacyStreamTypeFor(channel),
+            )
+        }
     }
 
     private fun abandonAudioFocus() {
         track?.let(audioFocusCoordinator::release)
     }
-
-    private fun pcmFormat(encoding: Int, channelMask: Int) = AndroidAudioFormat.Builder()
-        .setSampleRate(format.sampleRate)
-        .setChannelMask(channelMask)
-        .setEncoding(encoding)
-        .build()
 
     private fun streamType(): Int {
         val mode = if (advancedAudioChannelMapping) {
@@ -2570,23 +2704,6 @@ private class AudioRenderer(
             (frequencyIndex shl 7) or
             (format.channels.coerceIn(1, 7) shl 3)
         return byteArrayOf((value ushr 8).toByte(), value.toByte())
-    }
-
-    private fun usageFor(channel: AudioChannel): Int = when (channel) {
-        AudioChannel.MEDIA -> AudioAttributes.USAGE_MEDIA
-        AudioChannel.PHONE -> AudioAttributes.USAGE_VOICE_COMMUNICATION
-        // Android 7.x has no assistant usage and would record the track as an unknown usage.
-        AudioChannel.ASSISTANT -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            AudioAttributes.USAGE_ASSISTANT
-        } else {
-            AudioAttributes.USAGE_MEDIA
-        }
-        AudioChannel.NAVIGATION -> AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
-    }
-
-    private fun contentTypeFor(contentType: AudioContentType): Int = when (contentType) {
-        AudioContentType.MUSIC -> AudioAttributes.CONTENT_TYPE_MUSIC
-        AudioContentType.SPEECH -> AudioAttributes.CONTENT_TYPE_SPEECH
     }
 
     /** Minimal OpusHead CSD for the mono 48 kHz stream CarPlay negotiates. */
@@ -2664,7 +2781,11 @@ private class AudioRenderer(
                     }
                     return
                 }
-                feedCodec(accessUnit, timestampUs)
+                if (softwareOpusDecoder != null) {
+                    decodeSoftwareOpus(accessUnit)
+                } else {
+                    feedCodec(accessUnit, timestampUs)
+                }
             }
         }
     }
@@ -2698,7 +2819,7 @@ private class AudioRenderer(
             }
             return
         }
-        val input = codec.getInputBuffer(index) ?: return
+        val input = codecInputBufferCompat(codec, index) ?: return
         input.clear()
         if (payload.size <= input.remaining()) {
             input.put(payload)
@@ -2726,6 +2847,8 @@ private class AudioRenderer(
             val index = codec.dequeueOutputBuffer(info, 0)
             when {
                 index == MediaCodec.INFO_TRY_AGAIN_LATER -> return
+                @Suppress("DEPRECATION")
+                index == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> Unit
                 index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     // Vendor metadata inspection must not interrupt otherwise working playback.
                     if (decoderOutputReports < 4) runCatching {
@@ -2756,7 +2879,7 @@ private class AudioRenderer(
                     var copied = false
                     try {
                         if (size > 0) {
-                            val output = codec.getOutputBuffer(index)
+                            val output = codecOutputBufferCompat(codec, index)
                             if (output != null) {
                                 if (size > pcm.size) pcm = ByteArray(size)
                                 output.position(info.offset)
@@ -2772,7 +2895,7 @@ private class AudioRenderer(
                         val fill = lostMusicFill?.silenceBefore(info.presentationTimeUs, size / frameBytes, fillLimitFrames()) ?: 0
                         if (fill > 0) writeSilence(fill)
                         writePcm(pcm, 0, size)
-                        if (lostMusicFill != null) underrunsAfterLastWrite = track?.underrunCount ?: 0
+                        if (lostMusicFill != null) underrunsAfterLastWrite = track?.underrunCountCompat() ?: 0
                     }
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
                 }
@@ -2784,7 +2907,7 @@ private class AudioRenderer(
     /** The start level while the track still plays what it held before this buffer's hole, else 0. */
     private fun fillLimitFrames(): Int {
         val track = track ?: return 0
-        if (!playbackStarted || track.underrunCount != underrunsAfterLastWrite) return 0
+        if (!playbackStarted || track.underrunCountCompat() != underrunsAfterLastWrite) return 0
         return startThresholdBytes / frameBytes
     }
 
@@ -2830,7 +2953,11 @@ private class AudioRenderer(
             stallWatch?.writeStarted()
             diagnosticStage = "track-write"
             val count = try {
-                track.write(data, offset + written, writeLength, AudioTrack.WRITE_BLOCKING)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    track.write(data, offset + written, writeLength, AudioTrack.WRITE_BLOCKING)
+                } else {
+                    track.write(data, offset + written, writeLength)
+                }
             } finally {
                 stallWatch?.writeEnded()
             }
@@ -2882,7 +3009,7 @@ private class AudioRenderer(
 
     private fun startPlayback(track: AudioTrack) {
         diagnosticStage = "track-play"
-        underrunsAtPlaybackStart = track.underrunCount
+        underrunsAtPlaybackStart = track.underrunCountCompat()
         headAtPlaybackStart = track.playbackHeadPosition
         clockTrim?.measureAgain()
         track.play()
@@ -2959,7 +3086,7 @@ private class AudioRenderer(
             (playbackStarted && track.playState == AudioTrack.PLAYSTATE_PLAYING) to track.playbackHeadPosition
         } ?: return
         diagnosticStage = "track-restart"
-        underrunsAtPlaybackStart = track.underrunCount
+        underrunsAtPlaybackStart = track.underrunCountCompat()
         clockTrim?.measureAgain()
         // A track that cannot be told to play was not started again, so the report does not say it was.
         if (runCatching { track.play() }.isFailure) return
@@ -2997,7 +3124,7 @@ private class AudioRenderer(
             audioFocusCoordinator.replace(old, rebuilt!!)
             runCatching { old.release() }
         } else {
-            statsLastUnderruns = runCatching { old.underrunCount }.getOrDefault(0)
+            statsLastUnderruns = runCatching { old.underrunCountCompat() }.getOrDefault(0)
         }
         awaitingRebuiltTrack = true
         runCatching { report(MediaAudioLines.rebuilt(recreated)) }
@@ -3021,7 +3148,7 @@ private class AudioRenderer(
         if (mediaStartReported || playbackStartedNs == 0L || trackStall == null) return
         if (!force && nanoTime() - playbackStartedNs < MEDIA_START_REPORT_NS) return
         mediaStartReported = true
-        val line = MediaAudioLines.started(musicVolume, runCatching { track?.routedDevice?.type }.getOrNull(),
+        val line = MediaAudioLines.started(musicVolume, runCatching { routedDeviceTypeCompat(track) }.getOrNull(),
             actualLegacyStreamType ?: 0)
         Log.i(TAG, line)
         runCatching { report(line) }
@@ -3039,8 +3166,14 @@ private class AudioRenderer(
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.M)
+    @Suppress("unused") // Invoked via reflection by CallEarpieceFallbackTest and SilentCallModeExitTest.
     private fun checkCallRoute(device: AudioDeviceInfo?) {
-        if (device?.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) onRoutedToEarpiece?.invoke()
+        checkCallRouteType(device?.type)
+    }
+
+    private fun checkCallRouteType(deviceType: Int?) {
+        if (deviceType == TYPE_BUILTIN_EARPIECE) onRoutedToEarpiece?.invoke()
     }
 
     private fun trimClock(track: AudioTrack) {
@@ -3113,7 +3246,7 @@ private class AudioRenderer(
     private fun maintainPlaybackBuffer() {
         val track = track ?: return
         if (bufferProgress.shouldRebuffer(streamChannel() == AudioChannel.MEDIA, playbackStarted,
-                track.underrunCount > underrunsAtPlaybackStart, queue.isEmpty(), track.playbackHeadPosition,
+                track.underrunCountCompat() > underrunsAtPlaybackStart, queue.isEmpty(), track.playbackHeadPosition,
                 startThresholdBytes / 2L)) {
             // The hardware buffer has starved below the recovery floor. Pause without flushing
             // or discarding PCM, then use the configured start threshold again when music resumes.
@@ -3143,7 +3276,7 @@ private class AudioRenderer(
         val now = System.nanoTime()
         if (statsWindowStartNs == 0L) statsWindowStartNs = now
         if (!force && now - statsWindowStartNs < STATS_WINDOW_NS) return
-        val underruns = track?.underrunCount ?: 0
+        val underruns = track?.underrunCountCompat() ?: 0
         val lastRx = lastArrivalNs.get()
         val currentTrack = track
         val playbackHeadFrames = currentTrack?.playbackHeadPosition
@@ -3154,16 +3287,24 @@ private class AudioRenderer(
             previous?.let { (current - it) and 0xffff_ffffL }
         }
         val queuedFrames = playbackHeadFrames?.let { (totalWrittenFrames - it).coerceAtLeast(0L) }
+        val routedType = runCatching { routedDeviceTypeCompat(currentTrack) }.getOrNull()
         // A route decided before the listener was added reaches no callback; the stats see it.
-        if (mappedChannel == AudioChannel.PHONE) runCatching { checkCallRoute(currentTrack?.routedDevice) }
+        if (mappedChannel == AudioChannel.PHONE) runCatching { checkCallRouteType(routedType) }
         // "PHONE " marks the iPhone's own log lines, which the report drops, and it dropped every
         // call's playback line with it (#647).
         val channelName = if (mappedChannel == AudioChannel.PHONE) "CALL" else mappedChannel?.name
+        val bufferFrames = if (currentTrack == null) {
+            -1
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            currentTrack.bufferSizeInFrames
+        } else {
+            trackBufferBytes / frameBytes
+        }
         val line = "audio stats audioType=${format.audioType} channel=$channelName " +
-            "routeType=${currentTrack?.routedDevice?.type ?: -1} codec=${format.codec} " +
+            "routeType=${routedType ?: -1} codec=${format.codec} " +
             "trackState=${currentTrack?.state ?: -1} playState=${currentTrack?.playState ?: -1} " +
             "sampleRate=${currentTrack?.sampleRate ?: format.sampleRate} " +
-            "trackBufferFrames=${currentTrack?.bufferSizeInFrames ?: -1} " +
+            "trackBufferFrames=$bufferFrames " +
             "rx=${packetsReceived.getAndSet(0)} " +
             "dropped=${packetsDropped.getAndSet(0)} underruns=+${underruns - statsLastUnderruns} queue=${queue.size} " +
             "playing=$playbackStarted maxGapMs=${maxArrivalGapMs.getAndSet(0)} " +
@@ -3232,6 +3373,8 @@ private class AudioRenderer(
         abandonAudioFocus()
         val codec = codec
         this.codec = null
+        softwareOpusDecoder = null
+        opusPcmShorts = null
         if (codec != null) {
             try {
                 codec.stop()
@@ -3247,7 +3390,9 @@ private class AudioRenderer(
         val track = track
         this.track = null
         if (track != null) {
-            routingListener?.let { listener -> runCatching { track.removeOnRoutingChangedListener(listener) } }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                routingListener?.let { listener -> AudioTrackApi24.removeRoutingListener(track, listener) }
+            }
             routingListener = null
             try {
                 track.pause()
@@ -3270,6 +3415,7 @@ private class AudioRenderer(
     private companion object {
         const val TAG = "xcertplay-usb"
         const val AAC_OBJECT_TYPE_LC = 2
+        const val MAX_OPUS_FRAME_SAMPLES = 5_760
         const val MIN_OPUS_PACKET_BYTES = 4
         const val OPUS_CODEC_DELAY_NANOS = 6_500_000L
         const val OPUS_SEEK_PRE_ROLL_NANOS = 80_000_000L
@@ -3290,5 +3436,177 @@ private class AudioRenderer(
         const val MAX_QUEUE_FULL_REPORTS = 5
         /** A measurement follows each play() and each lag-guard cut; a stream that keeps rebuffering stops adding lines. */
         const val MAX_TRIM_MEASURED_REPORTS = 10
+        /** Mirrors AudioDeviceInfo.TYPE_BUILTIN_EARPIECE (API 23) without referencing the class on API 19. */
+        const val TYPE_BUILTIN_EARPIECE = 1
+    }
+}
+
+@RequiresApi(Build.VERSION_CODES.LOLLIPOP)
+private object AudioFocusApi21 {
+    fun create(
+        gain: Int,
+        rawAttributes: Any,
+        listener: AudioManager.OnAudioFocusChangeListener,
+        handler: Handler,
+    ): Any = AudioFocusRequestCompat(gain, rawAttributes as AudioAttributes, listener, handler)
+
+    fun request(handle: Any, manager: AudioManager): Int =
+        (handle as AudioFocusRequestCompat).request(manager)
+
+    fun abandon(handle: Any, manager: AudioManager) {
+        (handle as AudioFocusRequestCompat).abandon(manager)
+    }
+}
+
+@RequiresApi(Build.VERSION_CODES.LOLLIPOP)
+private object AudioTrackApi21 {
+    data class BuiltTrack(
+        val track: AudioTrack,
+        val routeLabel: String,
+        val focusAttributes: AudioAttributes,
+        val usage: Int,
+        val contentType: Int,
+    )
+
+    fun createTrack(
+        selection: AudioChannelSelection,
+        streamOverride: Int,
+        sampleRate: Int,
+        channelMask: Int,
+        encoding: Int,
+        trackBufferBytes: Int,
+        onFallback: () -> Unit,
+    ): BuiltTrack {
+        var attributes = LegacyAudioFallback.attributes(streamOverride) ?: audioAttributesFor(selection)
+        val built: AudioTrack
+        var routeLabel: String
+        if (streamOverride == 0) {
+            attributes = audioAttributesFor(selection)
+            routeLabel = "usage"
+            built = buildPlatformTrack(attributes, sampleRate, channelMask, encoding, trackBufferBytes)
+        } else {
+            val streamType = streamOverride
+            routeLabel = "streamType=$streamType"
+            built = LegacyAudioFallback.build(
+                createLegacy = {
+                    @Suppress("DEPRECATION")
+                    AudioTrack(
+                        streamType,
+                        sampleRate,
+                        channelMask,
+                        encoding,
+                        trackBufferBytes,
+                        AudioTrack.MODE_STREAM,
+                    )
+                },
+                isInitialized = { it.state == AudioTrack.STATE_INITIALIZED },
+                release = { it.release() },
+                createFallback = {
+                    routeLabel = "streamType=$streamType(fallback=usage)"
+                    onFallback()
+                    attributes = audioAttributesFor(selection)
+                    buildPlatformTrack(attributes, sampleRate, channelMask, encoding, trackBufferBytes)
+                },
+            )
+        }
+        val focusAttributes = audioTrackAttributesForFocus(built, attributes)
+        return BuiltTrack(
+            track = built,
+            routeLabel = routeLabel,
+            focusAttributes = focusAttributes,
+            usage = usageFor(selection.channel),
+            contentType = contentTypeFor(selection.contentType),
+        )
+    }
+
+    private fun buildPlatformTrack(
+        attributes: AudioAttributes,
+        sampleRate: Int,
+        channelMask: Int,
+        encoding: Int,
+        trackBufferBytes: Int,
+    ): AudioTrack {
+        val pcmFormat = AndroidAudioFormat.Builder()
+            .setSampleRate(sampleRate)
+            .setChannelMask(channelMask)
+            .setEncoding(encoding)
+            .build()
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            AudioTrack.Builder()
+                .setAudioAttributes(attributes)
+                .setAudioFormat(pcmFormat)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setBufferSizeInBytes(trackBufferBytes)
+                .build()
+        } else {
+            AudioTrack(
+                attributes,
+                pcmFormat,
+                trackBufferBytes,
+                AudioTrack.MODE_STREAM,
+                AudioManager.AUDIO_SESSION_ID_GENERATE,
+            )
+        }
+    }
+
+    fun acquireFocus(
+        coordinator: AudioFocusCoordinator,
+        track: AudioTrack,
+        channel: AudioChannel,
+        rawAttributes: Any,
+    ) {
+        coordinator.acquire(track, channel, rawAttributes as AudioAttributes)
+    }
+
+    fun attributesMetadata(rawAttributes: Any?): String {
+        val attrs = rawAttributes as? AudioAttributes
+        return "usage=${attrs?.usage} contentType=${attrs?.contentType} " +
+            "attributesSource=${if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) "track" else "configured"}"
+    }
+
+    private fun audioAttributesFor(selection: AudioChannelSelection): AudioAttributes =
+        AudioAttributes.Builder()
+            .setUsage(usageFor(selection.channel))
+            .setContentType(contentTypeFor(selection.contentType))
+            .build()
+
+    private fun usageFor(channel: AudioChannel): Int = when (channel) {
+        AudioChannel.MEDIA -> AudioAttributes.USAGE_MEDIA
+        AudioChannel.PHONE -> AudioAttributes.USAGE_VOICE_COMMUNICATION
+        // Android 7.x has no assistant usage and would record the track as an unknown usage.
+        AudioChannel.ASSISTANT -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            AudioAttributes.USAGE_ASSISTANT
+        } else {
+            AudioAttributes.USAGE_MEDIA
+        }
+        AudioChannel.NAVIGATION -> AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
+    }
+
+    private fun contentTypeFor(contentType: AudioContentType): Int = when (contentType) {
+        AudioContentType.MUSIC -> AudioAttributes.CONTENT_TYPE_MUSIC
+        AudioContentType.SPEECH -> AudioAttributes.CONTENT_TYPE_SPEECH
+    }
+}
+
+@RequiresApi(Build.VERSION_CODES.M)
+private object AudioTrackApi23 {
+    fun routedDeviceType(track: AudioTrack): Int? = track.routedDevice?.type
+}
+
+@RequiresApi(Build.VERSION_CODES.N)
+private object AudioTrackApi24 {
+    fun addRoutingListener(track: AudioTrack, onRoutedDeviceType: (Int?) -> Unit): Any? {
+        val listener = AudioRouting.OnRoutingChangedListener { routing ->
+            onRoutedDeviceType(routing.routedDevice?.type)
+        }
+        return if (runCatching { track.addOnRoutingChangedListener(listener, Handler(Looper.getMainLooper())) }.isSuccess) {
+            listener
+        } else {
+            null
+        }
+    }
+
+    fun removeRoutingListener(track: AudioTrack, listener: Any) {
+        runCatching { track.removeOnRoutingChangedListener(listener as AudioRouting.OnRoutingChangedListener) }
     }
 }

@@ -9,6 +9,7 @@ import android.util.Log
 import com.shilapi.xcertplay.airplay.AirPlayConfig
 import com.shilapi.xcertplay.airplay.AirPlayIdentity
 import com.shilapi.xcertplay.airplay.AirPlayInfoPlist
+import com.shilapi.xcertplay.compat.systemServiceCompat
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
@@ -20,6 +21,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
@@ -153,7 +155,7 @@ class CarPlayBonjour(
     private val services = LinkedBlockingQueue<NsdServiceInfo>()
     private val interfaceServices = LinkedBlockingQueue<Pair<CarPlayBonjourEndpoint, InetAddress>>()
     private val discoveryEvents = LinkedBlockingQueue<CarPlayBonjourEvent.Discovery>(32)
-    private val seenServices = ConcurrentHashMap.newKeySet<String>()
+    private val seenServices = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private val lifecycleLock = Any()
     private val localAdvertisedAddress = advertisedHostAddress()
     private val advertisedAddresses = (listOfNotNull(localAdvertisedAddress) + additionalAddresses).distinct()
@@ -174,7 +176,7 @@ class CarPlayBonjour(
     // The lock lifts the Wi-Fi chip's multicast filter, which only Android's Wi-Fi service applies. Where
     // Android has no Wi-Fi service (#294) there is no filter and no lock, and mDNS runs on the chosen interface.
     private val multicastLock: WifiManager.MulticastLock? = (context.applicationContext ?: context)
-        .getSystemService(WifiManager::class.java)
+        .systemServiceCompat(Context.WIFI_SERVICE, WifiManager::class.java)
         ?.createMulticastLock("carplay-bonjour")?.apply { setReferenceCounted(false) }
 
     private var started = false

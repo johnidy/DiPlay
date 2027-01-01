@@ -6,6 +6,8 @@ import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import com.shilapi.xcertplay.compat.hasPermissionCompat
+import com.shilapi.xcertplay.compat.systemServiceCompat
 /**
  * Diagnostic snapshot for Bluetooth state using public Android APIs.
  *
@@ -36,7 +38,9 @@ object BluetoothDiagnosticSnapshot {
 
     fun capture(context: Context): Snapshot {
         val apiLevel = Build.VERSION.SDK_INT
-        val manager = runCatching { context.getSystemService(BluetoothManager::class.java) }.getOrNull()
+        val manager = runCatching {
+            context.systemServiceCompat(Context.BLUETOOTH_SERVICE, BluetoothManager::class.java)
+        }.getOrNull()
         val hasBluetoothManager = manager != null
         val managerAdapter = runCatching { manager?.adapter }.getOrNull()
         val hasManagerAdapter = managerAdapter != null
@@ -59,7 +63,7 @@ object BluetoothDiagnosticSnapshot {
         val isEnabled = runCatching { effectiveAdapter?.isEnabled == true }.getOrDefault(false)
 
         val connectPermissionStatus = if (Build.VERSION.SDK_INT >= 31) {
-            if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
+            if (context.hasPermissionCompat(Manifest.permission.BLUETOOTH_CONNECT)) {
                 "GRANTED"
             } else {
                 "DENIED"
